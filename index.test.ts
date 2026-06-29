@@ -1196,6 +1196,68 @@ describe("proxy integration — session handling", () => {
 
   });
 
+  test("forces a fresh Cursor run after too many in-bridge tool pauses", async () => {
+    const runRequests: any[] = [];
+    const execClientMessages: any[] = [];
+    const previousMax = process.env.PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS;
+    process.env.PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS = "1";
+
+    setBridgeFactoryForTests((options) => new FakeBridge(options, (clientMessage, fake) => {
+      if (clientMessage.message.case === "runRequest") {
+        runRequests.push(clientMessage.message.value);
+        if (runRequests.length === 1) {
+          fake.emitServerMessage(makeMcpExecMessage("tc1", "read", { path: "README.md" }));
+          return;
+        }
+        setTimeout(() => {
+          fake.emitServerMessage(makeTextDeltaMessage("fresh path works"));
+          fake.emitServerMessage(makeCheckpointMessage());
+          fake.close(0);
+        }, 0);
+        return;
+      }
+      if (clientMessage.message.case === "execClientMessage") {
+        execClientMessages.push(clientMessage.message.value);
+        setTimeout(() => {
+          fake.emitServerMessage(makeTextDeltaMessage("fresh path works"));
+          fake.emitServerMessage(makeCheckpointMessage());
+          fake.close(0);
+        }, 0);
+      }
+    }));
+
+    const sessionId = "session-max-bridge-tools";
+    const port = await startProxy(async () => "test-token");
+
+    const first = await postChatCompletion(port, {
+      model: "gpt-5",
+      pi_session_id: sessionId,
+      messages: [{ role: "user", content: "inspect file" }],
+      tools: [{ type: "function", function: { name: "read" } }],
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.body).toContain('"finish_reason":"tool_calls"');
+    expect(runRequests).toHaveLength(1);
+
+    const second = await postChatCompletion(port, {
+      model: "gpt-5",
+      pi_session_id: sessionId,
+      messages: [
+        { role: "user", content: "inspect file" },
+        { role: "assistant", content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read", arguments: '{"path":"README.md"}' } }] },
+        { role: "tool", content: "README contents", tool_call_id: "tc1" },
+      ],
+    });
+
+    expect(second.statusCode).toBe(200);
+    expect(second.body).toContain("fresh path works");
+    expect(runRequests).toHaveLength(2);
+    expect(execClientMessages).toHaveLength(0);
+
+    if (previousMax === undefined) delete process.env.PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS;
+    else process.env.PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS = previousMax;
+  });
+
   test("partial tool-result batches stay in-flight until all pending tool results arrive", async () => {
     const execClientMessages: any[] = [];
     const sessionId = "session-partial-tools";

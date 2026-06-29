@@ -154,6 +154,34 @@ interface ActiveBridge {
   mcpTools: McpToolDefinition[];
   pendingExecs: PendingExec[];
   currentTurn: ParsedTurn;
+  /** Number of tool-call pauses on this bridge connection. */
+  toolPauseCount: number;
+}
+
+interface StreamWriterOptions {
+  /** Reset when upstream data or outbound SSE is emitted. */
+  idleTimeoutMs?: number;
+  onIdleTimeout?: () => void;
+}
+
+interface ChatCompletionOptions {
+  skipBridgeResume?: boolean;
+}
+
+const DEFAULT_RESUME_IDLE_TIMEOUT_MS = 90_000;
+
+function resolveResumeIdleTimeoutMs(): number {
+  const raw = process.env.PI_CURSOR_RESUME_IDLE_MS?.trim();
+  if (!raw) return DEFAULT_RESUME_IDLE_TIMEOUT_MS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_RESUME_IDLE_TIMEOUT_MS;
+}
+
+function resolveMaxInBridgeToolRounds(): number {
+  const raw = process.env.PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS?.trim();
+  if (!raw) return 10;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10;
 }
 
 export interface StoredConversation {
@@ -634,6 +662,7 @@ async function handleChatCompletion(
   req: IncomingMessage,
   res: ServerResponse,
   requestId: string,
+  options: ChatCompletionOptions = {},
 ): Promise<void> {
   const { systemPrompt, userText, turns, toolResults } = parseMessages(body.messages);
   const modelId = resolveModelId(body.model, body.reasoning_effort);
@@ -670,15 +699,47 @@ async function handleChatCompletion(
     hasActiveBridge: !!activeBridge,
   });
 
-  if (activeBridge && toolResults.length > 0) {
-    debugLog("chat.resume_tool_results", { requestId, bridgeKey, toolResults, pendingExecs: activeBridge.pendingExecs });
+  if (!options.skipBridgeResume && activeBridge && toolResults.length > 0) {
+    debugLog("chat.resume_tool_results", {
+      requestId,
+      bridgeKey,
+      toolResults,
+      pendingExecs: activeBridge.pendingExecs,
+      toolPauseCount: activeBridge.toolPauseCount,
+    });
     activeBridges.delete(bridgeKey);
-    if (activeBridge.bridge.alive) {
-      handleToolResultResume(activeBridge, toolResults, modelId, bridgeKey, convKey, turns, req, res, body.stream !== false, requestId);
+
+    const maxInBridgeToolRounds = resolveMaxInBridgeToolRounds();
+    const forceFreshContinuation = !activeBridge.bridge.alive
+      || activeBridge.toolPauseCount >= maxInBridgeToolRounds;
+
+    if (!forceFreshContinuation) {
+      handleToolResultResume(
+        activeBridge,
+        toolResults,
+        modelId,
+        bridgeKey,
+        convKey,
+        turns,
+        req,
+        res,
+        body.stream !== false,
+        requestId,
+        accessToken,
+        body,
+      );
       return;
     }
+
+    debugLog("chat.bridge_resume_skipped", {
+      requestId,
+      bridgeKey,
+      toolPauseCount: activeBridge.toolPauseCount,
+      maxInBridgeToolRounds,
+      bridgeAlive: activeBridge.bridge.alive,
+    });
     clearInterval(activeBridge.heartbeatTimer);
-    activeBridge.bridge.end();
+    if (activeBridge.bridge.alive) activeBridge.bridge.end();
   }
 
   if (activeBridge && activeBridges.has(bridgeKey)) {
@@ -689,6 +750,10 @@ async function handleChatCompletion(
 
   let stored = conversationStates.get(convKey);
   debugLog("chat.stored_state.before", { requestId, convKey, stored });
+  if (options.skipBridgeResume && toolResults.length > 0 && stored) {
+    debugLog("chat.invalidate_checkpoint_for_fresh_continuation", { requestId, convKey });
+    stored.checkpoint = null;
+  }
   if (!stored) {
     stored = {
       conversationId: deterministicConversationId(convKey),
@@ -1622,6 +1687,7 @@ function writeSSEStream(
   req: IncomingMessage,
   res: ServerResponse,
   requestId?: string,
+  writerOptions?: StreamWriterOptions,
 ): void {
   debugLog("stream.writer_start", { requestId, bridgeKey, convKey, modelId, completedTurnCount: completedTurns.length, currentTurn });
   const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 28)}`;
@@ -1634,9 +1700,44 @@ function writeSSEStream(
   });
 
   let closed = false;
+  let pausedForToolCall = false;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearIdleTimer = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+
+  const detachClientCloseListeners = () => {
+    req.removeListener("close", onClientClose);
+    res.removeListener("close", onClientClose);
+  };
+
+  const armIdleTimer = () => {
+    if (!writerOptions?.idleTimeoutMs || !writerOptions.onIdleTimeout) return;
+    clearIdleTimer();
+    idleTimer = setTimeout(() => {
+      if (closed || cancelled || pausedForToolCall) return;
+      debugLog("stream.idle_timeout", {
+        requestId,
+        bridgeKey,
+        convKey,
+        idleTimeoutMs: writerOptions.idleTimeoutMs,
+      });
+      cancelled = true;
+      clearIdleTimer();
+      detachClientCloseListeners();
+      cleanupBridge(bridge, heartbeatTimer, bridgeKey);
+      writerOptions.onIdleTimeout!();
+    }, writerOptions.idleTimeoutMs);
+  };
+
   const sendSSE = (data: object) => {
     if (closed) return;
     res.write(`data: ${JSON.stringify(data)}\n\n`);
+    armIdleTimer();
   };
   const sendDone = () => {
     if (closed) return;
@@ -1645,6 +1746,7 @@ function writeSSEStream(
   const closeResponse = () => {
     if (closed) return;
     closed = true;
+    clearIdleTimer();
     res.end();
   };
 
@@ -1668,19 +1770,23 @@ function writeSSEStream(
   let cancelled = false;
   let latestCheckpoint: Uint8Array | null = null;
 
-  // Detect client disconnect (e.g. user pressed Escape in pi)
+  // Detect client disconnect (e.g. user pressed Escape in pi).
+  // Intentional tool pauses detach these listeners before closing the response.
   const onClientClose = () => {
-    if (cancelled || closed) return;
+    if (cancelled || closed || pausedForToolCall) return;
     debugLog("stream.client_close", { requestId, bridgeKey, convKey });
     cancelled = true;
+    clearIdleTimer();
     cleanupBridge(bridge, heartbeatTimer, bridgeKey);
     closeResponse();
   };
   req.on("close", onClientClose);
   res.on("close", onClientClose);
+  armIdleTimer();
 
   const processChunk = createConnectFrameParser(
     (messageBytes) => {
+      armIdleTimer();
       try {
         const serverMessage = fromBinary(AgentServerMessageSchema, messageBytes);
         processServerMessage(
@@ -1725,10 +1831,21 @@ function writeSSEStream(
               }],
             }));
 
+            const existingBridge = activeBridges.get(bridgeKey);
+            pausedForToolCall = true;
+            detachClientCloseListeners();
             activeBridges.set(bridgeKey, {
               bridge, heartbeatTimer, blobStore, mcpTools, pendingExecs: state.pendingExecs, currentTurn,
+              toolPauseCount: (existingBridge?.toolPauseCount ?? 0) + 1,
             });
-            debugLog("stream.tool_call_pause", { requestId, bridgeKey, exec, pendingExecs: state.pendingExecs, currentTurn });
+            debugLog("stream.tool_call_pause", {
+              requestId,
+              bridgeKey,
+              exec,
+              pendingExecs: state.pendingExecs,
+              currentTurn,
+              toolPauseCount: (existingBridge?.toolPauseCount ?? 0) + 1,
+            });
 
             sendSSE(makeChunk({}, "tool_calls"));
             sendDone();
@@ -1766,10 +1883,10 @@ function writeSSEStream(
   bridge.onData(processChunk);
 
   bridge.onClose((code) => {
-    debugLog("stream.bridge_close", { requestId, bridgeKey, convKey, code, cancelled, mcpExecReceived, currentTurn, latestCheckpoint });
+    debugLog("stream.bridge_close", { requestId, bridgeKey, convKey, code, cancelled, mcpExecReceived, pausedForToolCall, currentTurn, latestCheckpoint });
     clearInterval(heartbeatTimer);
-    req.removeListener("close", onClientClose);
-    res.removeListener("close", onClientClose);
+    clearIdleTimer();
+    detachClientCloseListeners();
     const stored = conversationStates.get(convKey);
     if (stored) {
       for (const [k, v] of blobStore) stored.blobStore.set(k, v);
@@ -1780,6 +1897,16 @@ function writeSSEStream(
       }
     }
     if (cancelled) return;
+    if (mcpExecReceived || pausedForToolCall) {
+      activeBridges.delete(bridgeKey);
+      if (!closed && code !== 0) {
+        sendSSE(makeChunk({ content: "Bridge connection lost during tool continuation" }, "error"));
+        sendSSE(makeUsageChunk());
+        sendDone();
+        closeResponse();
+      }
+      return;
+    }
     if (!mcpExecReceived) {
       const flushed = tagFilter.flush();
       if (flushed.reasoning) sendSSE(makeChunk({ reasoning_content: flushed.reasoning }));
@@ -1791,12 +1918,6 @@ function writeSSEStream(
       sendSSE(makeUsageChunk());
       sendDone();
       closeResponse();
-    } else if (code !== 0) {
-      sendSSE(makeChunk({ content: "Bridge connection lost" }, "error"));
-      sendSSE(makeUsageChunk());
-      sendDone();
-      closeResponse();
-      activeBridges.delete(bridgeKey);
     }
   });
 }
@@ -1843,10 +1964,41 @@ function handleToolResultResume(
   req: IncomingMessage,
   res: ServerResponse,
   stream: boolean,
-  requestId?: string,
+  requestId: string | undefined,
+  accessToken: string,
+  body: ChatCompletionRequest,
 ): void {
   const { bridge, heartbeatTimer, blobStore, mcpTools, pendingExecs, currentTurn } = active;
   debugLog("tool_resume.start", { requestId, bridgeKey, convKey, toolResults, pendingExecs, currentTurn });
+
+  const fallbackToFreshContinuation = (reason: string) => {
+    debugLog("tool_resume.fallback", { requestId, bridgeKey, convKey, reason });
+    clearInterval(heartbeatTimer);
+    if (bridge.alive) {
+      sendCancelAction(bridge);
+      bridge.end();
+    }
+    activeBridges.delete(bridgeKey);
+    if (!res.headersSent) {
+      void handleChatCompletion(body, accessToken, req, res, requestId ?? nextDebugRequestId(), {
+        skipBridgeResume: true,
+      });
+      return;
+    }
+    if (!res.writableEnded) {
+      const completionId = `chatcmpl-${crypto.randomUUID().replace(/-/g, "").slice(0, 28)}`;
+      const created = Math.floor(Date.now() / 1000);
+      res.write(`data: ${JSON.stringify({
+        id: completionId,
+        object: "chat.completion.chunk",
+        created,
+        model: modelId,
+        choices: [{ index: 0, delta: { content: "Cursor tool continuation timed out; retrying with a fresh request may help." }, finish_reason: "error" }],
+      })}\n\n`);
+      res.write("data: [DONE]\n\n");
+      res.end();
+    }
+  };
 
   for (const result of toolResults) {
     const turnToolStep = currentTurn.steps.find((step) => step.kind === "toolCall" && step.toolCallId === result.toolCallId);
@@ -1865,6 +2017,7 @@ function handleToolResultResume(
       mcpTools,
       pendingExecs,
       currentTurn,
+      toolPauseCount: active.toolPauseCount,
     });
     debugLog("tool_resume.partial_wait", { requestId, bridgeKey, unresolvedExecs, currentTurn });
     respondWithPendingToolCalls(modelId, unresolvedExecs, stream, res);
@@ -1916,6 +2069,10 @@ function handleToolResultResume(
     req,
     res,
     requestId,
+    {
+      idleTimeoutMs: resolveResumeIdleTimeoutMs(),
+      onIdleTimeout: () => fallbackToFreshContinuation("idle_timeout"),
+    },
   );
 }
 

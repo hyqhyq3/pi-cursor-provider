@@ -136,6 +136,14 @@ That reconstruction preserves:
 - tool results
 - final assistant text after tool results
 
+### Tool continuation safeguards
+
+To avoid hangs after long in-bridge tool chains, the proxy:
+
+- Detaches HTTP client-close listeners when pausing for tool calls, so finishing the SSE response does not tear down the live upstream bridge.
+- Falls back to a fresh Cursor run after `PI_CURSOR_MAX_BRIDGE_TOOL_ROUNDS` pauses on the same bridge (default: `10`).
+- Times out idle tool-resume streams after `PI_CURSOR_RESUME_IDLE_MS` (default: `90000`) and retries via a fresh request when possible.
+
 ## Requirements
 
 - [Pi](https://github.com/badlogic/pi-mono)
